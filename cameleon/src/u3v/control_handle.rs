@@ -251,17 +251,11 @@ impl ControlHandle {
                 .recv(&mut self.buffer, self.config.timeout_duration)?;
 
             let ack = ack::AckPacket::parse(&self.buffer[0..recv_len])?;
-            self.verify_ack(&ack)?;
-
-            // Retry up to retry count.
-            if ack.scd_kind() == ack::ScdKind::Pending {
-                let pending_ack: ack::Pending = ack.scd_as()?;
-                std::thread::sleep(pending_ack.timeout);
+            if let AckOutcome::Pending(timeout) = consume_ack(&mut self.next_req_id, &ack)? {
+                std::thread::sleep(timeout);
                 retry_count -= 1;
                 continue;
             }
-
-            self.next_req_id = self.next_req_id.wrapping_add(1);
             ok = Some(recv_len);
             break;
         }
@@ -277,22 +271,6 @@ impl ControlHandle {
                 "the number of times pending was returned exceeds the retry_count.",
             )))
         }
-    }
-
-    fn verify_ack(&self, ack: &ack::AckPacket) -> ControlResult<()> {
-        let status = ack.status().kind();
-        if status != ack::StatusKind::GenCp(ack::GenCpStatus::Success) {
-            return Err(ControlError::Io(anyhow::Error::msg(format!(
-                "invalid status: {:?}",
-                ack.status().kind()
-            ))));
-        }
-
-        if ack.request_id() != self.next_req_id {
-            return Err(ControlError::Io(anyhow::Error::msg("request id mismatch")));
-        }
-
-        Ok(())
     }
 
     fn verify_xml(&mut self, xml: &[u8], ent: register_map::ManifestEntry) -> ControlResult<()> {
@@ -619,5 +597,108 @@ impl From<SharedControlHandle> for Box<dyn DeviceControl> {
 impl From<ControlHandle> for Box<dyn DeviceControl> {
     fn from(ctrl: ControlHandle) -> Self {
         Box::new(ctrl)
+    }
+}
+
+enum AckOutcome {
+    Pending(Duration),
+    Done,
+}
+
+/// Matches `ack` to the outstanding command and advances `next_req_id` once the command is
+/// finished, whatever its status. GenCP devices treat a repeated request id as a resend and
+/// replay the previous ack, so reusing it after one rejected command would make every later
+/// command (including AcquisitionStop) fail the same way.
+fn consume_ack(next_req_id: &mut u16, ack: &ack::AckPacket) -> ControlResult<AckOutcome> {
+    if ack.request_id() != *next_req_id {
+        return Err(ControlError::Io(anyhow::Error::msg("request id mismatch")));
+    }
+    let status = ack.status().kind();
+    if status == ack::StatusKind::GenCp(ack::GenCpStatus::Success)
+        && ack.scd_kind() == ack::ScdKind::Pending
+    {
+        let pending: ack::Pending = ack.scd_as()?;
+        return Ok(AckOutcome::Pending(pending.timeout));
+    }
+    *next_req_id = next_req_id.wrapping_add(1);
+    if status != ack::StatusKind::GenCp(ack::GenCpStatus::Success) {
+        return Err(ControlError::Io(anyhow::Error::msg(format!(
+            "invalid status: {status:?}"
+        ))));
+    }
+    Ok(AckOutcome::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUCCESS: u16 = 0x0000;
+    const INVALID_PARAMETER: u16 = 0x8002;
+    const WRITE_MEM_ACK: u16 = 0x0803;
+    const PENDING_ACK: u16 = 0x0805;
+
+    fn ack_bytes(status: u16, scd_kind: u16, request_id: u16, scd: &[u8]) -> Vec<u8> {
+        let mut buf = 0x4356_3355_u32.to_le_bytes().to_vec();
+        for field in [status, scd_kind, scd.len() as u16, request_id] {
+            buf.extend_from_slice(&field.to_le_bytes());
+        }
+        buf.extend_from_slice(scd);
+        buf
+    }
+
+    fn consume(next_req_id: &mut u16, bytes: &[u8]) -> ControlResult<AckOutcome> {
+        consume_ack(next_req_id, &ack::AckPacket::parse(bytes).unwrap())
+    }
+
+    #[test]
+    fn success_advances_request_id() {
+        let mut id = 7;
+        let bytes = ack_bytes(SUCCESS, WRITE_MEM_ACK, 7, &[0, 0, 4, 0]);
+        assert!(matches!(consume(&mut id, &bytes), Ok(AckOutcome::Done)));
+        assert_eq!(id, 8);
+    }
+
+    #[test]
+    fn rejected_command_still_advances_request_id() {
+        let mut id = 7;
+        let bytes = ack_bytes(INVALID_PARAMETER, WRITE_MEM_ACK, 7, &[]);
+        assert!(matches!(consume(&mut id, &bytes), Err(ControlError::Io(_))));
+        assert_eq!(id, 8);
+
+        // The next command's ack is matched against the new id.
+        let next = ack_bytes(SUCCESS, WRITE_MEM_ACK, 8, &[0, 0, 4, 0]);
+        assert!(matches!(consume(&mut id, &next), Ok(AckOutcome::Done)));
+        assert_eq!(id, 9);
+    }
+
+    #[test]
+    fn pending_keeps_request_id() {
+        let mut id = 7;
+        let timeout_ms: u16 = 30;
+        let mut scd = vec![0, 0];
+        scd.extend_from_slice(&timeout_ms.to_le_bytes());
+        let bytes = ack_bytes(SUCCESS, PENDING_ACK, 7, &scd);
+        match consume(&mut id, &bytes) {
+            Ok(AckOutcome::Pending(t)) => assert_eq!(t, Duration::from_millis(timeout_ms.into())),
+            _ => panic!("expected pending"),
+        }
+        assert_eq!(id, 7);
+    }
+
+    #[test]
+    fn mismatched_request_id_is_rejected_without_advancing() {
+        let mut id = 7;
+        let bytes = ack_bytes(SUCCESS, WRITE_MEM_ACK, 6, &[0, 0, 4, 0]);
+        assert!(matches!(consume(&mut id, &bytes), Err(ControlError::Io(_))));
+        assert_eq!(id, 7);
+    }
+
+    #[test]
+    fn request_id_wraps() {
+        let mut id = u16::MAX;
+        let bytes = ack_bytes(INVALID_PARAMETER, WRITE_MEM_ACK, u16::MAX, &[]);
+        assert!(consume(&mut id, &bytes).is_err());
+        assert_eq!(id, 0);
     }
 }
