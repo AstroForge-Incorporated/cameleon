@@ -71,6 +71,15 @@ impl PayloadStream for StreamHandle {
         })
     }
 
+    fn reset_endpoint(&mut self) -> StreamResult<()> {
+        unwrap_or_poisoned!(self.inner.lock())?
+            .clear_halt()
+            .map_err(|e| {
+                error!(?e);
+                e.into()
+            })
+    }
+
     fn close(&mut self) -> StreamResult<()> {
         if self.is_loop_running() {
             self.stop_streaming_loop()?;

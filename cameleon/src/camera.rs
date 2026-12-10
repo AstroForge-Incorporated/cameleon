@@ -303,6 +303,12 @@ impl<Ctrl, Strm, Ctxt> Camera<Ctrl, Strm, Ctxt> {
             return Err(StreamError::InStreaming.into());
         }
 
+        // Transfers cancelled by a previous stream, in this process or another, can leave the
+        // host and device out of step on the endpoint, which makes the first transfer overflow.
+        // The stream interface is disabled first in case a previous owner left it running.
+        self.ctrl.disable_streaming()?;
+        self.strm.reset_endpoint()?;
+
         // Enable streaimng.
         self.ctrl.enable_streaming()?;
         let mut ctxt = self.params_ctxt()?;
@@ -573,6 +579,10 @@ pub trait PayloadStream {
 
     /// Stops streaming.
     fn stop_streaming_loop(&mut self) -> StreamResult<()>;
+
+    /// Resets the host and device sides of the stream endpoint. Must be called while the device
+    /// is not streaming.
+    fn reset_endpoint(&mut self) -> StreamResult<()>;
 
     /// Returns `true` if streaming loop is running.
     fn is_loop_running(&self) -> bool;
