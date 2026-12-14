@@ -4,3 +4,8 @@ members = ["device", "cameleon", "gentl", "genapi", "impl"]
 [workspace.metadata.release]
 # Use single tag for all crates (config for `cargo release`):
 tag-name = "cameleon-v{{version}}"
+
+# cargo2nix builds a member crate with this root's profiles, not the consumer's. Consumers link
+# with fat LTO, which needs bitcode in these rlibs.
+[profile.release]
+lto = "fat"
